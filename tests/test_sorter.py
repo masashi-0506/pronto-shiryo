@@ -1,0 +1,510 @@
+"""作り物の資料と棚だけで確かめる。本物の道具は呼ばない。"""
+import contextlib
+import datetime as dt
+import io
+import json
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import openpyxl
+import sorter as s
+
+NOW = dt.datetime(2026, 12, 5, 7, 45, tzinfo=s.JST)
+
+
+def message(body, number=1, account=100, minutes=0, sent=None):
+    return {'message_id': str(number), 'account_id': account, 'name': '試験の店長',
+            'send_time': int((sent or NOW).timestamp()) + minutes * 60, 'body': body}
+
+
+def upload(number=111, name='作り物.txt', caption=''):
+    return f'{caption}[info][title][dtext:file_uploaded][/title][download:{number}]{name} (38.32 KB)[/download][/info]'
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.root = self.base / 'drive'
+        self.state = self.base / 'state'
+        self.state.mkdir()
+        self.root.mkdir()
+        for shelf in [s.PRIVATE, s.PROFIT, s.MEETING, s.MATERIAL, *(f'{s.CONTRACT}/{store}' for store in s.STORES)]:
+            (self.root / shelf).mkdir(parents=True, exist_ok=True)
+        self.messages = []
+        self.payloads = {}
+        self.calls = []
+        self.bodies = []
+        self.fail = None
+        self.downloads = []
+        self.ask_reply = {'result': 'made', 'task_id': 567}
+        self.mock = patch('sorter.subprocess.run', side_effect=self.command)
+        self.mock.start()
+        self.addCleanup(self.mock.stop)
+
+    def command(self, args, **kwargs):
+        self.assertIsInstance(args, list)
+        self.assertEqual(args[0], sys.executable)
+        self.assertNotIn('shell', kwargs)
+        self.calls.append(args)
+        action = args[2]
+        if action == self.fail:
+            return subprocess.CompletedProcess(args, 1, '', '作り物の秘密の名前')
+        if action == 'history':
+            data = {'messages': self.messages}
+        elif action == 'download':
+            self.assertEqual(args[3], s.ROOM)
+            file_id, folder = args[4], Path(args[5])
+            self.downloads.append(file_id)
+            name, content = self.payloads.get(file_id, ('作り物.txt', b'plain'))
+            path = folder / name
+            path.write_bytes(content)
+            data = {'saved': str(path), 'bytes': len(content)}
+        elif action == 'ask':
+            self.assertEqual(args[4:], ['--kind', s.TASK_KIND])
+            self.bodies.append(Path(args[3]).read_text())
+            data = self.ask_reply
+        elif action == 'ask-close':
+            self.assertEqual(args[3], '567')
+            data = {'status': 'done'}
+        elif action == 'send':
+            self.assertEqual(args[3], s.ERROR_ROOM)
+            self.bodies.append(Path(args[4]).read_text())
+            data = {'ok': True}
+        else:
+            self.fail_test_action(action)
+        return subprocess.CompletedProcess(args, 0, json.dumps(data), '')
+
+    def fail_test_action(self, action):
+        raise AssertionError(action)
+
+    def execute(self, dry=False, **kwargs):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = s.run(self.state, self.root, dry=dry, now=NOW, **kwargs)
+        self.output, self.error_output = out.getvalue(), err.getvalue()
+        return status
+
+    def workbook(self, cell='作り物', title='試験'):
+        book = openpyxl.Workbook()
+        book.active.title = title
+        book.active['A1'] = cell
+        book.create_sheet('二枚目')['C3'] = '普通の文'
+        stream = io.BytesIO()
+        book.save(stream)
+        book.close()
+        return stream.getvalue()
+
+
+class ParsingTests(unittest.TestCase):
+    def test_attachments_inheritance_multiple_and_skips(self):
+        rows = [message(upload(1, '一つ.xlsx', '  11月の月報です。\n'), 1),
+                message(upload(2) + upload(3), 2, minutes=10),
+                message(upload(4), 3, account=101, minutes=10),
+                message(upload(5), 4, minutes=21),
+                message(upload(6, caption='ボット'), 5, account=11687305),
+                message('[info][title][dtext:chatroom_created][/title]作成[/info]', 6)]
+        items = s.attachments(rows[::-1], dt.date(2026, 12, 4))
+        self.assertEqual([x['file_id'] for x in items], ['1', '2', '3', '4', '5'])
+        self.assertEqual(items[0]['name'], '一つ.xlsx')
+        self.assertEqual([x['caption'] for x in items], ['11月の月報です。'] * 3 + ['', ''])
+
+    def test_since_is_japan_date(self):
+        time = dt.datetime(2026, 12, 3, 15, tzinfo=dt.timezone.utc)
+        self.assertEqual(len(s.attachments([message(upload(), sent=time)], dt.date(2026, 12, 4))), 1)
+        self.assertFalse(s.attachments([message(upload(), sent=time - dt.timedelta(seconds=1))], dt.date(2026, 12, 4)))
+
+    def test_kind_priority_and_pl_boundaries(self):
+        cases = {'雇用 月報': '契約書', '資格 営業許可': '資格', '許可証 消防': '営業許可',
+                 '消防 月報': '消防', '材料比率 PL': '材料比率', '26年10月・11月見込PL': '損益',
+                 '１１月 Ｐｌ': '損益', 'Apple': '分からない', 'pl月報': '損益',
+                 '月報 会議': '月報', '前年比': '業績会議', '不明': '分からない'}
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(s.classify(text), expected)
+
+    def test_stores(self):
+        for text, expected in [('一宮', s.STORES[0]), ('岐阜 アスティ', s.STORES[1]),
+                               ('恵比寿', s.STORES[2]), ('霞', s.STORES[3]),
+                               ('一宮 岐阜', None), ('試験', None)]:
+            self.assertEqual(s.store_for(text), expected)
+
+    def test_months(self):
+        cases = [('26年10月・11月見込PL', '', '2026-11'), ('', '材料比率報告書_2611', '2026-11'),
+                 ('', '', '2026-11'), ('２０２５年１２月 ２０２６年３月', '', '2026-03'),
+                 ('10月', '2611', '2026-10'), ('2025年11月', '', '2025-11'),
+                 ('13月', '2610', '2026-10'), ('123261199', '', '2026-11')]
+        for caption, name, expected in cases:
+            with self.subTest(caption=caption, name=name):
+                self.assertEqual(s.month_for(caption, name, NOW), expected)
+        january = NOW.replace(month=1)
+        self.assertEqual(s.month_for('12月', '', january), '2025-12')
+        self.assertEqual(s.month_for('', '', january), '2025-12')
+
+    def test_gap(self):
+        rows = [message('', number=i) for i in range(100)]
+        self.assertFalse(s.possible_gap(rows, None))
+        self.assertTrue(s.possible_gap(rows, s.stamp(NOW - dt.timedelta(days=1))))
+        self.assertFalse(s.possible_gap(rows, s.stamp(NOW)))
+        self.assertFalse(s.possible_gap(rows[:99], s.stamp(NOW - dt.timedelta(days=1))))
+
+
+class ContentTests(Fixture):
+    def test_excel_all_sheets_and_titles(self):
+        path = self.base / '試験.xlsx'
+        book = openpyxl.Workbook()
+        book.create_sheet('別のシート')['D5'] = '基本給の作り物'
+        book.save(path)
+        book.close()
+        self.assertEqual(s.salary_in(path), (True, True))
+        path.write_bytes(self.workbook(title='給与の作り物'))
+        self.assertEqual(s.salary_in(path), (True, True))
+        path.write_bytes(self.workbook())
+        self.assertEqual(s.salary_in(path), (True, False))
+        path.rename(self.base / '試験.xlsm')
+        self.assertEqual(s.salary_in(self.base / '試験.xlsm'), (True, False))
+
+    def test_text_encodings_and_unreadable(self):
+        for encoding in ('utf-8-sig', 'cp932'):
+            path = self.base / '試験.csv'
+            path.write_bytes('試験,時給'.encode(encoding))
+            self.assertEqual(s.salary_in(path), (True, True))
+        for suffix, content in [('.txt', b'plain'), ('.csv', b'\x81'), ('.xlsx', b'broken'),
+                                ('.pdf', b'plain'), ('.xls', b'plain')]:
+            path = self.base / ('試験' + suffix)
+            path.write_bytes(content)
+            self.assertEqual(s.salary_in(path), (True, False) if suffix == '.txt' else (False, False))
+
+    def test_all_eight_routes(self):
+        cases = [('損益', False, True, None, f'{s.PROFIT}/2026-11'),
+                 ('月報', True, True, None, f'{s.ARCHIVE}/2026-11'),
+                 ('契約書', False, False, s.STORES[0], f'{s.CONTRACT}/{s.STORES[0]}'),
+                 ('契約書', True, False, None, s.PENDING),
+                 ('資格', False, False, None, f'{s.ARCHIVE}/許認可・資格'),
+                 ('営業許可', True, False, None, f'{s.ARCHIVE}/許認可・資格'),
+                 ('消防', False, False, None, f'{s.ARCHIVE}/許認可・資格'),
+                 ('月報', False, False, None, f'{s.ARCHIVE}/2026-11'),
+                 ('材料比率', False, False, None, f'{s.ARCHIVE}/2026-11'),
+                 ('業績会議', False, False, None, f'{s.ARCHIVE}/2026-11'),
+                 ('月報', True, False, None, f'{s.MEETING}/2026-11_業績会議'),
+                 ('業績会議', True, False, None, f'{s.MEETING}/2026-11_業績会議'),
+                 ('材料比率', True, False, None, s.MATERIAL),
+                 ('分からない', True, False, None, s.PENDING)]
+        for kind, readable, salary, store, expected in cases:
+            self.assertEqual(s.shelf_for(kind, '2026-11', store, readable, salary), expected)
+
+
+class ShelfTests(Fixture):
+    def test_missing_existing_shelves_are_not_created(self):
+        for parent, shelf in [(s.PROFIT, f'{s.PROFIT}/2026-11'),
+                              (s.MEETING, f'{s.MEETING}/2026-11_業績会議'),
+                              (s.MATERIAL, s.MATERIAL),
+                              (f'{s.CONTRACT}/{s.STORES[0]}', f'{s.CONTRACT}/{s.STORES[0]}')]:
+            (self.root / parent).rmdir()
+            with self.assertRaises(s.Trouble):
+                s.prepare_shelf(self.root, shelf)
+            self.assertFalse((self.root / parent).exists())
+        import shutil
+        shutil.rmtree(self.root / s.PRIVATE)
+        with self.assertRaises(s.Trouble):
+            s.prepare_shelf(self.root, s.PENDING)
+        self.assertFalse((self.root / s.PRIVATE).exists())
+
+    def test_allowed_folders(self):
+        for shelf in (s.PENDING, f'{s.ARCHIVE}/2026-11', f'{s.ARCHIVE}/許認可・資格',
+                      f'{s.PROFIT}/2026-11', f'{s.MEETING}/2026-11_業績会議'):
+            self.assertTrue(s.prepare_shelf(self.root, shelf).is_dir())
+        for shelf in (f'{s.PRIVATE}/勝手な棚', f'{s.PROFIT}/2026-99', '04_ほかの棚'):
+            with self.assertRaises(s.Trouble):
+                s.prepare_shelf(self.root, shelf)
+
+    def test_traversal_and_links_rejected(self):
+        for shelf in (f'{s.PRIVATE}/../04_ほかの棚', '../外', '/tmp', f'{s.PRIVATE}/../../外'):
+            with self.assertRaises(s.Trouble):
+                s.safe_path(self.root, shelf)
+        outside = self.base / 'outside'
+        outside.mkdir()
+        (self.root / s.ARCHIVE).symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(s.Trouble):
+            s.prepare_shelf(self.root, f'{s.ARCHIVE}/2026-11')
+        self.assertFalse(list(outside.iterdir()))
+        (self.root / s.ARCHIVE).unlink()
+        (self.root / s.ARCHIVE).symlink_to(self.root / s.PROFIT, target_is_directory=True)
+        with self.assertRaises(s.Trouble):
+            s.prepare_shelf(self.root, f'{s.ARCHIVE}/2026-11')
+        with self.assertRaises(s.Trouble):
+            s.shelf_for('契約書', '2026-11', '../外', True, False)
+
+    def test_copy_duplicates_and_size_failure(self):
+        source = self.base / '作り物.txt'
+        source.write_bytes(b'abc')
+        targets = [s.copy_file(source, self.root, s.MATERIAL, '2026-12-05') for _ in range(3)]
+        self.assertEqual([x.name for x in targets], ['2026-12-05_作り物.txt', '2026-12-05_作り物 (2).txt', '2026-12-05_作り物 (3).txt'])
+        self.assertEqual([x.read_bytes() for x in targets], [b'abc'] * 3)
+        with patch('sorter.shutil.copyfileobj', side_effect=lambda src, dst: dst.write(b'x')):
+            with self.assertRaises(s.Trouble):
+                s.copy_file(source, self.root, s.MATERIAL, '2026-12-05')
+        self.assertEqual(len(list((self.root / s.MATERIAL).iterdir())), 3)
+
+    def test_final_file_symlink_rejected(self):
+        source = self.base / '作り物.txt'
+        source.write_bytes(b'abc')
+        (self.root / s.MATERIAL / '2026-12-05_作り物.txt').symlink_to(self.base / 'outside')
+        with self.assertRaises(s.Trouble):
+            s.copy_file(source, self.root, s.MATERIAL, '2026-12-05')
+
+
+class RunTests(Fixture):
+    def test_done_no_names_and_never_repeated(self):
+        self.messages = [message(upload(caption='材料比率 2611'))]
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        self.assertEqual(set(done['111']), {'at', 'kind', 'month', 'shelf'})
+        self.assertNotIn('作り物', json.dumps(done, ensure_ascii=False))
+        self.assertTrue(self.execute()['ok'])
+        self.assertEqual(self.downloads, ['111'])
+        self.assertFalse(list((self.state / 'staging').iterdir()))
+        self.assertNotIn('作り物', self.output)
+
+    def test_salary_workbook_and_unreadable_monthly(self):
+        self.messages = [message(upload(111, '作り物.xlsx', '月報')), message(upload(222, '作り物.pdf', '月報'), 2)]
+        self.payloads = {'111': ('作り物.xlsx', self.workbook('給与の作り物')), '222': ('作り物.pdf', b'fake')}
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        self.assertEqual({item['shelf'] for item in done.values()}, {f'{s.ARCHIVE}/2026-11'})
+
+    def test_dry_no_copy_no_state_no_notifications(self):
+        self.messages = [message(upload(caption='月報'))]
+        s.write_json(self.state / 'done.json', {'999': {'kind': '月報'}})
+        s.write_json(self.state / 'status.json', {'task_id': 567})
+        before = {p: p.read_bytes() for p in self.state.glob('*.json')}
+        self.assertTrue(self.execute(dry=True)['ok'])
+        row = json.loads(self.output)
+        self.assertEqual(set(row), {'file_id', 'kind', 'month', 'shelf', 'readable', 'salary'})
+        self.assertNotIn('作り物', self.output)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.state.glob('*.json')})
+        self.assertFalse((self.root / s.MEETING / '2026-11_業績会議').exists())
+        self.assertEqual([a[2] for a in self.calls], ['history', 'download'])
+        self.assertFalse(list((self.state / 'staging').iterdir()))
+
+    def test_pending_task_and_close(self):
+        self.messages = [message(upload(caption='不明な作り物'))]
+        result = self.execute()
+        self.assertEqual(result['task_id'], 567)
+        self.assertIn('資料が 1 件', self.bodies[0])
+        self.assertIn('https://www.chatwork.com/#!rid455042146', self.bodies[0])
+        self.assertNotIn('作り物', self.bodies[0])
+        self.assertFalse(list(self.state.glob('notice-*')))
+        for path in (self.root / s.PENDING).iterdir():
+            path.unlink()
+        self.assertIsNone(self.execute()['task_id'])
+        self.assertEqual([a[2] for a in self.calls].count('ask-close'), 1)
+
+    def test_failed_download_retried_and_one_safe_notice(self):
+        self.messages = [message(upload(111, '秘密の作り物.txt', '秘密の作り物')), message(upload(222), 2)]
+        self.fail = 'download'
+        result = self.execute()
+        self.assertEqual(result['error_count'], 2)
+        self.assertEqual([a[2] for a in self.calls].count('send'), 1)
+        self.assertIn('ファイルを取り出せない 2件', self.bodies[0])
+        self.assertNotIn('秘密', ''.join(self.bodies) + self.output + (self.state / 'status.json').read_text())
+        self.assertFalse((self.state / 'done.json').exists())
+        self.assertFalse(list((self.state / 'staging').iterdir()))
+        self.fail = None
+        self.assertTrue(self.execute()['ok'])
+        self.assertEqual(self.downloads, ['111', '222'])
+
+    def test_missing_shelf_retries(self):
+        self.messages = [message(upload(caption='損益'))]
+        (self.root / s.PROFIT).rmdir()
+        self.assertFalse(self.execute()['ok'])
+        self.assertFalse((self.root / s.PROFIT).exists())
+        self.assertFalse((self.state / 'done.json').exists())
+        (self.root / s.PROFIT).mkdir()
+        self.assertTrue(self.execute()['ok'])
+        self.assertEqual(self.downloads, ['111', '111'])
+
+    def test_history_error_and_gap_notify(self):
+        self.fail = 'history'
+        self.assertFalse(self.execute()['ok'])
+        self.fail = None
+        self.messages = [message('', number=i) for i in range(100)]
+        s.write_json(self.state / 'status.json', {'last_run': s.stamp(NOW - dt.timedelta(days=1))})
+        self.assertIn('取りこぼしたかもしれない', self.execute()['errors'])
+
+    def test_bad_state_stops_without_overwrite(self):
+        path = self.state / 'done.json'
+        path.write_text('{broken')
+        self.assertFalse(self.execute()['ok'])
+        self.assertEqual(path.read_text(), '{broken')
+        self.assertNotIn('history', [a[2] for a in self.calls])
+
+    def test_failed_task_close_keeps_number(self):
+        s.write_json(self.state / 'status.json', {'task_id': 567})
+        self.fail = 'ask-close'
+        self.assertEqual(self.execute()['task_id'], 567)
+
+    def test_hidden_files_only_close_pending_task(self):
+        folder = self.root / s.PENDING
+        folder.mkdir()
+        for name in ('.DS_Store', '._作り物.txt', 'Icon\r'):
+            (folder / name).write_bytes(b'fake')
+        hidden = folder / '.作り物の隠しフォルダ'
+        hidden.mkdir()
+        (hidden / '作り物.txt').write_bytes(b'fake')
+        s.write_json(self.state / 'status.json', {'task_id': 567})
+        self.assertEqual(s.pending_count(self.root), 0)
+        result = self.execute()
+        self.assertTrue(result['ok'])
+        self.assertIsNone(result['task_id'])
+        self.assertEqual([a[2] for a in self.calls], ['history', 'ask-close'])
+        self.assertTrue((folder / '.DS_Store').exists())
+
+    def test_visible_nested_files_are_counted(self):
+        folder = self.root / s.PENDING / '作り物のフォルダ'
+        folder.mkdir(parents=True)
+        (folder / '作り物.txt').write_bytes(b'fake')
+        (folder / '.DS_Store').write_bytes(b'fake')
+        (folder / 'Icon\r').write_bytes(b'fake')
+        self.assertEqual(s.pending_count(self.root), 1)
+
+    def test_busy_keeps_previous_task_without_error(self):
+        folder = self.root / s.PENDING
+        folder.mkdir()
+        (folder / '作り物.txt').write_bytes(b'fake')
+        self.ask_reply = {'result': 'busy', 'task_id': None}
+        s.write_json(self.state / 'status.json', {'task_id': 567})
+        result = self.execute()
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['task_id'], 567)
+        self.assertEqual(json.loads((self.state / 'status.json').read_text())['task_id'], 567)
+        self.assertEqual([a[2] for a in self.calls], ['history', 'ask'])
+
+    def test_busy_without_previous_task_is_not_error(self):
+        folder = self.root / s.PENDING
+        folder.mkdir()
+        (folder / '作り物.txt').write_bytes(b'fake')
+        self.ask_reply = {'result': 'busy', 'task_id': None}
+        result = self.execute()
+        self.assertTrue(result['ok'])
+        self.assertIsNone(result['task_id'])
+        self.assertNotIn('send', [a[2] for a in self.calls])
+
+    def test_ask_accepts_made_open_and_unknown_with_number(self):
+        for result in ('made', 'open', 'unknown'):
+            for task_id in (567, '567'):
+                with self.subTest(result=result, task_id=task_id):
+                    self.ask_reply = {'result': result, 'task_id': task_id}
+                    self.assertEqual(s.Commands().ask(self.state, 1), task_id)
+
+    def test_ask_rejects_failed_and_missing_number(self):
+        replies = [{'result': 'failed', 'task_id': 567},
+                   {'result': 'failed', 'task_id': None},
+                   {'result': 'made'}, {'result': 'open', 'task_id': None},
+                   {'result': 'unknown', 'task_id': None},
+                   {'result': 'unknown', 'task_id': True},
+                   {'result': 'unknown', 'task_id': '作り物'}, {'task_id': 567}]
+        for reply in replies:
+            with self.subTest(reply=reply):
+                self.ask_reply = reply
+                with self.assertRaisesRegex(s.Trouble, '^仕分けのタスクを作れない$'):
+                    s.Commands().ask(self.state, 1)
+
+    def test_commands_use_current_python(self):
+        s.Commands().history()
+        self.assertEqual(self.calls[0][0], sys.executable)
+
+    def test_download_outside_rejected(self):
+        outside = self.base / 'outside.txt'
+        outside.write_bytes(b'plain')
+        data = {'saved': str(outside), 'bytes': 5}
+        with patch.object(s.Commands, 'call', return_value=data):
+            with self.assertRaises(s.Trouble):
+                s.Commands().download('111', self.state)
+
+    def test_staging_link_leaves_outside_untouched(self):
+        outside = self.base / 'outside'
+        (outside / '111').mkdir(parents=True)
+        protected = outside / '111' / '作り物.txt'
+        protected.write_bytes(b'keep')
+        (self.state / 'staging').symlink_to(outside, target_is_directory=True)
+        self.messages = [message(upload(caption='月報'))]
+        self.assertFalse(self.execute()['ok'])
+        self.assertEqual(protected.read_bytes(), b'keep')
+        self.assertFalse(self.downloads)
+
+    def test_done_save_failure_removes_copy_for_retry(self):
+        self.messages = [message(upload(caption='材料比率'))]
+        original = s.write_json
+
+        def fail_done(path, data):
+            if path.name == 'done.json':
+                raise OSError('作り物の秘密の名前')
+            original(path, data)
+
+        with patch('sorter.write_json', side_effect=fail_done):
+            self.assertFalse(self.execute()['ok'])
+        self.assertFalse(list((self.root / s.MATERIAL).iterdir()))
+        self.assertFalse((self.state / 'done.json').exists())
+        self.assertNotIn('秘密', self.output + ''.join(self.bodies))
+        self.assertTrue(self.execute()['ok'])
+        self.assertEqual(len(list((self.root / s.MATERIAL).iterdir())), 1)
+
+    def test_notification_failure_is_recorded_without_second_send(self):
+        self.messages = [message(upload(caption='損益'))]
+        (self.root / s.PROFIT).rmdir()
+        self.fail = 'send'
+        result = self.execute()
+        self.assertIn('エラーの知らせを送れない', result['errors'])
+        self.assertEqual([a[2] for a in self.calls].count('send'), 1)
+        self.assertFalse(json.loads((self.state / 'status.json').read_text())['ok'])
+
+    def test_pending_walk_error_does_not_close_task(self):
+        (self.root / s.PENDING).mkdir()
+        s.write_json(self.state / 'status.json', {'task_id': 567})
+
+        def fail_walk(folder, **kwargs):
+            kwargs['onerror'](PermissionError())
+            return []
+
+        with patch('sorter.os.walk', side_effect=fail_walk):
+            self.assertEqual(self.execute()['task_id'], 567)
+        self.assertNotIn('ask-close', [a[2] for a in self.calls])
+
+    def test_main_lock(self):
+        import fcntl
+        with (self.state / 'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(s.main(['--state-dir', str(self.state), '--drive', str(self.root)]), 0)
+        self.assertFalse(self.calls)
+
+    def test_drive_discovery_exactly_one(self):
+        with patch('sorter.HOME', self.base):
+            with self.assertRaises(s.Trouble):
+                s.discover_drive()
+            shelf = self.base / 'Library/CloudStorage/GoogleDrive-test/マイドライブ/PRONTO（新陽フードサービス）'
+            shelf.mkdir(parents=True)
+            self.assertEqual(s.discover_drive(), shelf)
+            other = self.base / 'Library/CloudStorage/GoogleDrive-other/マイドライブ/PRONTO（新陽フードサービス）'
+            other.mkdir(parents=True)
+            with self.assertRaises(s.Trouble):
+                s.discover_drive()
+
+    def test_launchd(self):
+        path = Path(__file__).resolve().parents[1] / 'launchd/com.shinyo.pronto-shiryo.plist'
+        with path.open('rb') as stream:
+            data = plistlib.load(stream)
+        self.assertEqual(data['StartCalendarInterval'], {'Hour': 7, 'Minute': 45})
+        self.assertFalse(data['RunAtLoad'])
+        self.assertEqual(data['ProgramArguments'][1], '-u')
+
+
+if __name__ == '__main__':
+    unittest.main()
