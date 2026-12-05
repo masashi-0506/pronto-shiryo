@@ -468,7 +468,8 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
         errors[str(exc)] += 1
     except OSError:
         errors['棚や記録を使えない'] += 1
-    status = {'last_run': stamp(now), 'ok': not errors, 'counts': dict(counts),
+    status = {'last_run': stamp(now), 'last_ok': old.get('last_ok') if errors else stamp(now),
+              'ok': not errors, 'counts': dict(counts),
               'errors': dict(errors), 'error_count': sum(errors.values()), 'task_id': task_id}
     if not dry:
         # タスクの番号を先に残す。知らせに失敗しても、次の回に閉じられるようにする。
@@ -484,10 +485,12 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
             except OSError:
                 errors['エラーの知らせを送れない'] += 1
         status.update(ok=not errors, errors=dict(errors), error_count=sum(errors.values()))
+        status['last_ok'] = status['last_run'] if status['ok'] else old.get('last_ok')
         try:
             write_json(state / 'status.json', status)
         except OSError:
             status['ok'] = False
+            status['last_ok'] = old.get('last_ok')
         print(json.dumps({'件数': dict(counts), 'エラー': dict(errors)}, ensure_ascii=False))
     elif errors:
         print(json.dumps({'エラー': dict(errors)}, ensure_ascii=False), file=sys.stderr)

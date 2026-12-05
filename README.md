@@ -42,7 +42,7 @@ Mac mini で毎朝 7:45 に、Chatwork「プロント＋SV（資料提出）」�
 - 毎日の予定：`~/Library/LaunchAgents/com.shinyo.pronto-shiryo.plist`（7:45、読み込み直後には動かさない）
 - 取り出した控え：`~/.pronto-shiryo/staging/<file_id>/`。棚へ写したあと消す。下見でも消す。
 - 済んだ番号：`~/.pronto-shiryo/done.json`。番号ごとに時刻・種類・月・棚だけ。ファイル名は残さず、済んだ番号は再処理しない。
-- 様子：`~/.pronto-shiryo/status.json`（最後の実行時刻、成功したか、種類ごとの件数、エラーの種類と件数、タスク番号）
+- 様子：`~/.pronto-shiryo/status.json`（最後の実行時刻、最後にうまくいった時刻 `last_ok`、成功したか、種類ごとの件数、エラーの種類と件数、タスク番号）。`last_ok` は成功した回の `last_run` と同じ形の文字で、エラーの回は前の値を引き継ぐ。まだ成功の記録が無ければ `null`。
 - ログ：`~/Library/Logs/pronto-shiryo.log`（件数と種類だけ）
 - 二重実行の防止：`~/.pronto-shiryo/lock` の fcntl ロック
 

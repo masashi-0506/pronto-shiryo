@@ -261,6 +261,68 @@ class ShelfTests(Fixture):
 
 
 class RunTests(Fixture):
+    def test_success_records_last_ok(self):
+        previous = s.stamp(NOW - dt.timedelta(days=1))
+        s.write_json(self.state / 'status.json', {'last_ok': previous})
+        result = self.execute()
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['last_ok'], s.stamp(NOW))
+        saved = json.loads((self.state / 'status.json').read_text())
+        self.assertEqual(saved['last_ok'], saved['last_run'])
+        self.assertEqual(saved, result)
+
+    def test_error_keeps_last_ok_from_success(self):
+        first = self.execute()
+        self.assertTrue(first['ok'])
+        self.fail = 'history'
+        later = NOW + dt.timedelta(days=1)
+        with patch(__name__ + '.NOW', later):
+            result = self.execute()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['last_run'], s.stamp(later))
+        self.assertEqual(result['last_ok'], first['last_ok'])
+        self.assertEqual(json.loads((self.state / 'status.json').read_text()), result)
+
+    def test_first_error_has_null_last_ok(self):
+        self.fail = 'history'
+        result = self.execute()
+        self.assertFalse(result['ok'])
+        self.assertIsNone(result['last_ok'])
+        self.assertIsNone(json.loads((self.state / 'status.json').read_text())['last_ok'])
+
+    def test_error_without_previous_last_ok_has_null(self):
+        s.write_json(self.state / 'status.json', {'last_run': s.stamp(NOW - dt.timedelta(days=1))})
+        self.fail = 'history'
+        result = self.execute()
+        self.assertFalse(result['ok'])
+        self.assertIsNone(result['last_ok'])
+        self.assertIsNone(json.loads((self.state / 'status.json').read_text())['last_ok'])
+
+    def test_status_save_error_keeps_last_ok(self):
+        previous = s.stamp(NOW - dt.timedelta(days=1))
+        for failed_save in (1, 2):
+            with self.subTest(failed_save=failed_save):
+                s.write_json(self.state / 'status.json', {'last_ok': previous})
+                original = s.write_json
+                saves = 0
+
+                def fail_status(path, data):
+                    nonlocal saves
+                    if path.name == 'status.json':
+                        saves += 1
+                        if saves == failed_save:
+                            raise OSError('作り物の保存エラー')
+                    original(path, data)
+
+                with patch('sorter.write_json', side_effect=fail_status):
+                    result = self.execute()
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['last_ok'], previous)
+                if failed_save == 1:
+                    saved = json.loads((self.state / 'status.json').read_text())
+                    self.assertFalse(saved['ok'])
+                    self.assertEqual(saved['last_ok'], previous)
+
     def test_done_no_names_and_never_repeated(self):
         self.messages = [message(upload(caption='材料比率 2611'))]
         self.assertTrue(self.execute()['ok'])
