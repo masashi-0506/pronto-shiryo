@@ -157,10 +157,15 @@ class ParsingTests(unittest.TestCase):
 
     def test_gap(self):
         rows = [message('', number=i) for i in range(100)]
-        self.assertFalse(s.possible_gap(rows, None))
+        self.assertTrue(s.possible_gap(rows, None))
         self.assertTrue(s.possible_gap(rows, s.stamp(NOW - dt.timedelta(days=1))))
-        self.assertFalse(s.possible_gap(rows, s.stamp(NOW)))
+        self.assertTrue(s.possible_gap(rows, s.stamp(NOW)))
+        self.assertFalse(s.possible_gap(rows, s.stamp(NOW + dt.timedelta(seconds=1))))
+        self.assertFalse(s.possible_gap(rows[:99], None))
         self.assertFalse(s.possible_gap(rows[:99], s.stamp(NOW - dt.timedelta(days=1))))
+        self.assertFalse(s.possible_gap([], None))
+        rows[50] = message('', number=50, sent=NOW - dt.timedelta(seconds=1))
+        self.assertFalse(s.possible_gap(rows, s.stamp(NOW)))
 
 
 class ContentTests(Fixture):
@@ -371,6 +376,7 @@ class RunTests(Fixture):
         result = self.execute()
         self.assertTrue(result['ok'])
         self.assertEqual(result['last_ok'], s.stamp(NOW))
+        self.assertEqual(result['gap_base'], s.stamp(NOW))
         saved = json.loads((self.state / 'status.json').read_text())
         self.assertEqual(saved['last_ok'], saved['last_run'])
         self.assertEqual(saved, result)
@@ -406,7 +412,7 @@ class RunTests(Fixture):
         previous = s.stamp(NOW - dt.timedelta(days=1))
         for failed_save in (1, 2):
             with self.subTest(failed_save=failed_save):
-                s.write_json(self.state / 'status.json', {'last_ok': previous})
+                s.write_json(self.state / 'status.json', {'last_ok': previous, 'gap_base': previous})
                 original = s.write_json
                 saves = 0
 
@@ -422,10 +428,12 @@ class RunTests(Fixture):
                     result = self.execute()
                 self.assertFalse(result['ok'])
                 self.assertEqual(result['last_ok'], previous)
+                self.assertEqual(result['gap_base'], previous)
                 if failed_save == 1:
                     saved = json.loads((self.state / 'status.json').read_text())
                     self.assertFalse(saved['ok'])
                     self.assertEqual(saved['last_ok'], previous)
+                    self.assertEqual(saved['gap_base'], previous)
 
     def test_done_no_names_and_never_repeated(self):
         self.messages = [message(upload(caption='材料比率 2611'))]
@@ -495,6 +503,82 @@ class RunTests(Fixture):
         (self.root / s.PROFIT).mkdir()
         self.assertTrue(self.execute()['ok'])
         self.assertEqual(self.downloads, ['111', '111'])
+
+    def test_gap_uses_last_ok(self):
+        previous = s.stamp(NOW - dt.timedelta(days=2))
+        s.write_json(self.state / 'status.json', {'last_run': s.stamp(NOW), 'last_ok': previous})
+        self.messages = [message('', number=i, sent=NOW - dt.timedelta(days=1)) for i in range(100)]
+        result = self.execute()
+        self.assertEqual(result['errors'], {'取りこぼしたかもしれない': 1})
+        self.assertEqual(result['last_ok'], previous)
+        self.assertEqual(result['gap_base'], s.stamp(NOW))
+        self.assertEqual([call[2] for call in self.calls], ['history', 'send'])
+        self.assertIn('取りこぼしたかもしれない 1件', self.bodies[0])
+
+    def test_gap_without_base_uses_last_ok_for_old_history(self):
+        s.write_json(self.state / 'status.json', {'last_ok': s.stamp(NOW)})
+        self.messages = [message('', number=i, minutes=i - 100) for i in range(100)]
+        result = self.execute()
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['gap_base'], s.stamp(NOW))
+        self.assertEqual([call[2] for call in self.calls], ['history'])
+
+    def test_gap_warning_clears_on_next_run(self):
+        self.messages = [message('', number=i, minutes=i - 100) for i in range(100)]
+        first = self.execute()
+        self.assertEqual(first['errors'], {'取りこぼしたかもしれない': 1})
+        self.assertEqual(first['gap_base'], s.stamp(NOW))
+        self.assertIsNone(first['last_ok'])
+        self.assertEqual(json.loads((self.state / 'status.json').read_text())['gap_base'], s.stamp(NOW))
+        self.messages = self.messages[10:] + [message('', number=100 + i, minutes=i) for i in range(10)]
+        later = NOW + dt.timedelta(hours=1)
+        with patch(__name__ + '.NOW', later):
+            second = self.execute()
+        self.assertTrue(second['ok'])
+        self.assertEqual(second['gap_base'], s.stamp(later))
+        self.assertEqual(second['last_ok'], s.stamp(later))
+        self.assertEqual([call[2] for call in self.calls].count('send'), 1)
+
+    def test_gap_after_failed_download_leaves_history(self):
+        previous = s.stamp(NOW - dt.timedelta(hours=2))
+        s.write_json(self.state / 'status.json', {'last_ok': previous, 'gap_base': previous})
+        self.messages = [message(upload(caption='【領収書】見本スーパー'), minutes=-60)]
+        self.fail = 'download'
+        first = self.execute()
+        self.assertEqual(first['errors'], {'ファイルを取り出せない': 1})
+        self.assertEqual(first['gap_base'], previous)
+        self.assertEqual(json.loads((self.state / 'status.json').read_text())['gap_base'], previous)
+        self.fail = None
+        self.messages = [message('', number=i, minutes=i) for i in range(100)]
+        with patch(__name__ + '.NOW', NOW + dt.timedelta(hours=2)):
+            second = self.execute()
+        self.assertEqual(second['errors'], {'取りこぼしたかもしれない': 1})
+        self.assertEqual(second['gap_base'], second['last_run'])
+
+    def test_gap_warning_with_other_error_keeps_base(self):
+        previous = s.stamp(NOW - dt.timedelta(days=1))
+        s.write_json(self.state / 'status.json', {'gap_base': previous})
+        self.messages = [message('', number=i) for i in range(99)] + [message(upload(), number=100)]
+        self.fail = 'download'
+        result = self.execute()
+        self.assertEqual(result['errors'], {'取りこぼしたかもしれない': 1, 'ファイルを取り出せない': 1})
+        self.assertEqual(result['gap_base'], previous)
+        self.assertEqual(json.loads((self.state / 'status.json').read_text())['gap_base'], previous)
+
+    def test_gap_notice_failure_keeps_base(self):
+        previous = s.stamp(NOW - dt.timedelta(days=1))
+        s.write_json(self.state / 'status.json', {'gap_base': previous})
+        self.messages = [message('', number=i) for i in range(100)]
+        self.fail = 'send'
+        result = self.execute()
+        self.assertIn('エラーの知らせを送れない', result['errors'])
+        self.assertEqual(result['gap_base'], previous)
+        self.assertEqual(json.loads((self.state / 'status.json').read_text())['gap_base'], previous)
+
+    def test_gap_without_last_ok_warns_even_with_last_run(self):
+        s.write_json(self.state / 'status.json', {'last_run': s.stamp(NOW)})
+        self.messages = [message('', number=i, sent=NOW - dt.timedelta(days=1)) for i in range(100)]
+        self.assertIn('取りこぼしたかもしれない', self.execute()['errors'])
 
     def test_history_error_and_gap_notify(self):
         self.fail = 'history'

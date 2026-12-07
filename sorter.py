@@ -371,9 +371,11 @@ class Commands:
 
 
 def possible_gap(messages: list[dict], previous: str | None) -> bool:
-    if not previous or len(messages) < 100:
+    if len(messages) < 100:
         return False
-    return min(int(m['send_time']) for m in messages) > dt.datetime.fromisoformat(previous).timestamp()
+    if not previous:
+        return True
+    return min(int(m['send_time']) for m in messages) >= dt.datetime.fromisoformat(previous).timestamp()
 
 
 def pending_count(root: Path) -> int:
@@ -417,7 +419,7 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
             raise Trouble('ドライブの場所を決められない')
         messages = commands.history()
         try:
-            gap = possible_gap(messages, old.get('last_run'))
+            gap = possible_gap(messages, old.get('gap_base') or old.get('last_ok'))
             files = attachments(messages, since)
         except (KeyError, TypeError, ValueError, OverflowError):
             raise Trouble('発言の形が読めない') from None
@@ -489,6 +491,7 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
     except OSError:
         errors['棚や記録を使えない'] += 1
     status = {'last_run': stamp(now), 'last_ok': old.get('last_ok') if errors else stamp(now),
+              'gap_base': old.get('gap_base'),
               'ok': not errors, 'counts': dict(counts),
               'errors': dict(errors), 'error_count': sum(errors.values()), 'task_id': task_id}
     if not dry:
@@ -506,11 +509,15 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
                 errors['エラーの知らせを送れない'] += 1
         status.update(ok=not errors, errors=dict(errors), error_count=sum(errors.values()))
         status['last_ok'] = status['last_run'] if status['ok'] else old.get('last_ok')
+        # 取りこぼしの知らせだけなら、次はこの回から見張る。ほかの失敗があれば進めない。
+        if not (errors.keys() - {'取りこぼしたかもしれない'}):
+            status['gap_base'] = status['last_run']
         try:
             write_json(state / 'status.json', status)
         except OSError:
             status['ok'] = False
             status['last_ok'] = old.get('last_ok')
+            status['gap_base'] = old.get('gap_base')
         print(json.dumps({'件数': dict(counts), 'エラー': dict(errors)}, ensure_ascii=False))
     elif errors:
         print(json.dumps({'エラー': dict(errors)}, ensure_ascii=False), file=sys.stderr)
