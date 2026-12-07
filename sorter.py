@@ -492,6 +492,7 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
         errors['棚や記録を使えない'] += 1
     status = {'last_run': stamp(now), 'last_ok': old.get('last_ok') if errors else stamp(now),
               'gap_base': old.get('gap_base'),
+              'notice_date': old.get('notice_date'), 'notice_kinds': old.get('notice_kinds', []),
               'ok': not errors, 'counts': dict(counts),
               'errors': dict(errors), 'error_count': sum(errors.values()), 'task_id': task_id}
     if not dry:
@@ -500,13 +501,18 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
             write_json(state / 'status.json', status)
         except OSError:
             errors['記録を保存できない'] += 1
-        if errors:
+        today = now.astimezone(JST).date().isoformat()
+        if errors and (old.get('ok') or status['notice_date'] != today
+                       or sorted(errors) != status['notice_kinds']):
             try:
                 commands.notify(state, errors)
             except Trouble as exc:
                 errors[str(exc)] += 1
             except OSError:
                 errors['エラーの知らせを送れない'] += 1
+            else:
+                status['notice_date'] = today
+                status['notice_kinds'] = sorted(errors)
         status.update(ok=not errors, errors=dict(errors), error_count=sum(errors.values()))
         status['last_ok'] = status['last_run'] if status['ok'] else old.get('last_ok')
         # 取りこぼしの知らせだけなら、次はこの回から見張る。ほかの失敗があれば進めない。

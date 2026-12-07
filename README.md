@@ -1,6 +1,6 @@
 # PRONTO 資料提出の整理係（pronto-shiryo）
 
-Mac mini で毎朝 7:45 に、Chatwork「プロント＋SV（資料提出）」（455042146）のファイルを Google ドライブの PRONTO の棚へ写す小さな係。Chatwork の原本は消さない。AI は使わない（お金は掛からない）。
+Mac mini で 7:45〜22:45 の毎時に、Chatwork「プロント＋SV（資料提出）」（455042146）のファイルを Google ドライブの PRONTO の棚へ写す小さな係。Chatwork の原本は消さない。AI は使わない（お金は掛からない）。
 
 ## 決まり
 

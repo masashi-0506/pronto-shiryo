@@ -706,6 +706,69 @@ class RunTests(Fixture):
         self.assertTrue(self.execute()['ok'])
         self.assertEqual(len(list((self.root / s.MATERIAL).iterdir())), 1)
 
+    def test_notice_once_per_day_unless_kinds_change(self):
+        self.fail = 'history'
+        first = self.execute()
+        self.assertEqual(first['notice_date'], NOW.date().isoformat())
+        self.assertEqual(first['notice_kinds'], ['発言を取り出せない'])
+        self.execute()
+        self.assertEqual([call[2] for call in self.calls].count('send'), 1)
+        self.fail = 'download'
+        self.messages = [message(upload())]
+        changed = self.execute()
+        self.assertEqual(changed['notice_kinds'], ['ファイルを取り出せない'])
+        self.assertEqual([call[2] for call in self.calls].count('send'), 2)
+        with patch(__name__ + '.NOW', NOW + dt.timedelta(days=1)):
+            following = self.execute()
+        self.assertEqual(following['notice_date'], (NOW + dt.timedelta(days=1)).date().isoformat())
+        self.assertEqual([call[2] for call in self.calls].count('send'), 3)
+        self.assertEqual(json.loads((self.state / 'status.json').read_text()), following)
+
+    def test_notice_after_success_sends_again(self):
+        self.fail = 'history'
+        self.execute()
+        self.fail = None
+        self.assertTrue(self.execute()['ok'])
+        self.fail = 'history'
+        self.execute()
+        self.assertEqual([call[2] for call in self.calls].count('send'), 2)
+
+    def test_notice_uses_japan_date(self):
+        self.fail = 'history'
+        before = dt.datetime(2026, 12, 5, 14, 59, tzinfo=dt.timezone.utc)
+        with patch(__name__ + '.NOW', before):
+            first = self.execute()
+        with patch(__name__ + '.NOW', before + dt.timedelta(minutes=2)):
+            second = self.execute()
+        self.assertEqual(first['notice_date'], '2026-12-05')
+        self.assertEqual(second['notice_date'], '2026-12-06')
+        self.assertEqual([call[2] for call in self.calls].count('send'), 2)
+
+    def test_notice_count_change_does_not_send_again(self):
+        self.fail = 'download'
+        self.messages = [message(upload())]
+        self.execute()
+        self.messages.append(message(upload(222), number=2))
+        result = self.execute()
+        self.assertEqual(result['errors'], {'ファイルを取り出せない': 2})
+        self.assertEqual([call[2] for call in self.calls].count('send'), 1)
+
+    def test_notice_failure_keeps_previous_record(self):
+        previous = {'notice_date': (NOW - dt.timedelta(days=1)).date().isoformat(),
+                    'notice_kinds': ['発言を取り出せない']}
+        s.write_json(self.state / 'status.json', previous)
+        self.messages = [message(upload(caption='損益'))]
+        (self.root / s.PROFIT).rmdir()
+        self.fail = 'send'
+        result = self.execute()
+        for key, value in previous.items():
+            self.assertEqual(result[key], value)
+        self.fail = None
+        result = self.execute()
+        self.assertEqual(result['notice_date'], NOW.date().isoformat())
+        self.assertEqual(result['notice_kinds'], ['前からあるはずの棚がない'])
+        self.assertEqual([call[2] for call in self.calls].count('send'), 2)
+
     def test_notification_failure_is_recorded_without_second_send(self):
         self.messages = [message(upload(caption='損益'))]
         (self.root / s.PROFIT).rmdir()
@@ -714,6 +777,8 @@ class RunTests(Fixture):
         self.assertIn('エラーの知らせを送れない', result['errors'])
         self.assertEqual([a[2] for a in self.calls].count('send'), 1)
         self.assertFalse(json.loads((self.state / 'status.json').read_text())['ok'])
+        self.assertIsNone(result['notice_date'])
+        self.assertEqual(result['notice_kinds'], [])
 
     def test_pending_walk_error_does_not_close_task(self):
         (self.root / s.PENDING).mkdir()
@@ -751,7 +816,7 @@ class RunTests(Fixture):
         path = Path(__file__).resolve().parents[1] / 'launchd/com.shinyo.pronto-shiryo.plist'
         with path.open('rb') as stream:
             data = plistlib.load(stream)
-        self.assertEqual(data['StartCalendarInterval'], {'Hour': 7, 'Minute': 45})
+        self.assertEqual(data['StartCalendarInterval'], [{'Hour': h, 'Minute': 45} for h in range(7, 23)])
         self.assertFalse(data['RunAtLoad'])
         self.assertEqual(data['ProgramArguments'][1], '-u')
 
