@@ -32,6 +32,8 @@ MANAGERS = '12_店長用（前田・住野・店長）'
 PROFIT = f'{PRIVATE}/試算表・店ごとの損益'
 ARCHIVE = f'{PRIVATE}/資料提出の控え（前田・住野だけ）'
 PENDING = f'{PRIVATE}/資料提出_仕分け待ち'
+RECEIPTS = f'{PRIVATE}/領収書の写真'
+RECEIPT_MARK = '【領収書】'
 MEETING = f'{MANAGERS}/05_業績会議'
 CONTRACT = f'{MANAGERS}/アルバイトさんの契約書'
 MATERIAL = f'{MANAGERS}/材料比率報告書（毎月10日まで・前の月の分）'
@@ -55,6 +57,12 @@ def stamp(now: dt.datetime) -> str:
     return now.astimezone(JST).isoformat(timespec='seconds')
 
 
+def is_receipt(own_caption: str) -> bool:
+    """その発言自身のコメントの、最初の行だけで見分ける。"""
+    lines = nfkc(own_caption).strip().splitlines()
+    return bool(lines) and lines[0].startswith(RECEIPT_MARK)
+
+
 def attachments(messages: list[dict], since: dt.date) -> list[dict]:
     """古い順に、ファイルと資料の名前の文を取り出す。"""
     result = []
@@ -67,17 +75,18 @@ def attachments(messages: list[dict], since: dt.date) -> list[dict]:
             continue
         sent = dt.datetime.fromtimestamp(int(message['send_time']), JST)
         account = str(message['account_id'])
-        caption = message['body'].split('[info]', 1)[0].strip()
+        own_caption = message['body'].split('[info]', 1)[0].strip()
+        caption = own_caption
         if not caption and account in previous:
             earlier, text = previous[account]
-            if 0 <= (sent - earlier).total_seconds() <= 600:
+            if 0 <= (sent - earlier).total_seconds() <= 600 and not is_receipt(text):
                 caption = text
         previous[account] = (sent, caption)
         if sent.date() < since:
             continue
         for file_id, name in files:
             result.append({'file_id': file_id, 'name': SIZE.sub('', name).strip(),
-                           'caption': caption, 'sent': sent})
+                           'caption': caption, 'own_caption': own_caption, 'sent': sent})
     return result
 
 
@@ -208,7 +217,9 @@ def safe_path(root: Path, relative: str) -> Path:
 def prepare_shelf(root: Path, shelf: str, create: bool = True) -> Path:
     """決められた子フォルダだけ作る。前から要る棚は作らない。"""
     path = safe_path(root, shelf)
-    allowed = shelf in (ARCHIVE, PENDING, f'{ARCHIVE}/許認可・資格')
+    allowed = shelf in (ARCHIVE, PENDING, RECEIPTS, f'{ARCHIVE}/許認可・資格')
+    if shelf.startswith(RECEIPTS + '/'):
+        allowed |= bool(MONTH.fullmatch(shelf[len(RECEIPTS) + 1:]))
     if shelf.startswith(ARCHIVE + '/'):
         allowed |= bool(MONTH.fullmatch(shelf[len(ARCHIVE) + 1:]))
     if shelf.startswith(PROFIT + '/'):
@@ -219,14 +230,17 @@ def prepare_shelf(root: Path, shelf: str, create: bool = True) -> Path:
     if not allowed and shelf not in existing:
         raise Trouble('置き場が安全でない')
     required = (PRIVATE if shelf == PENDING or shelf == ARCHIVE or shelf.startswith(ARCHIVE + '/')
+                or shelf == RECEIPTS or shelf.startswith(RECEIPTS + '/')
                 else PROFIT if shelf.startswith(PROFIT + '/')
                 else MEETING if shelf.startswith(MEETING + '/') else shelf)
     if not safe_path(root, required).is_dir():
         raise Trouble('前からあるはずの棚がない')
     if create and allowed:
-        # 控えの棚と、そのすぐ下だけ。ほかの親は自動で作らない。
+        # 控え・領収書の棚と、そのすぐ下だけ。ほかの親は自動で作らない。
         if shelf.startswith(ARCHIVE + '/'):
             safe_path(root, ARCHIVE).mkdir(exist_ok=True)
+        if shelf.startswith(RECEIPTS + '/'):
+            safe_path(root, RECEIPTS).mkdir(exist_ok=True)
         safe_path(root, shelf).mkdir(exist_ok=True)
     return path
 
@@ -426,11 +440,17 @@ def run(state: Path, root: Path | None = None, *, since: dt.date = dt.date(2026,
                     shutil.rmtree(staging)
                 staging.mkdir(parents=True)
                 source = commands.download(file_id, staging)
-                text = item['caption'] + '\n' + item['name']
-                kind = classify(text)
-                month = month_for(item['caption'], item['name'], item['sent'])
-                readable, salary = salary_in(source)
-                shelf = shelf_for(kind, month, store_for(text), readable, salary)
+                if is_receipt(item['own_caption']):
+                    kind = '領収書'
+                    month = item['sent'].astimezone(JST).strftime('%Y-%m')
+                    readable, salary = False, False
+                    shelf = f'{RECEIPTS}/{month}'
+                else:
+                    text = item['caption'] + '\n' + item['name']
+                    kind = classify(text)
+                    month = month_for(item['caption'], item['name'], item['sent'])
+                    readable, salary = salary_in(source)
+                    shelf = shelf_for(kind, month, store_for(text), readable, salary)
                 prepare_shelf(root, shelf, create=False)
                 if dry:
                     print(json.dumps({'file_id': file_id, 'kind': kind, 'month': month,

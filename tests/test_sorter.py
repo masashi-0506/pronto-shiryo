@@ -103,6 +103,13 @@ class Fixture(unittest.TestCase):
 
 
 class ParsingTests(unittest.TestCase):
+    def test_receipt_mark_on_first_line(self):
+        for caption in ('【領収書】見本スーパー', '　【領収書】見本スーパー\n補足',
+                        '\n 【領収書】見本スーパー　'):
+            self.assertTrue(s.is_receipt(caption))
+        for caption in ('', '【月報】\n【領収書】', '補足【領収書】', '【領収書の写真】'):
+            self.assertFalse(s.is_receipt(caption))
+
     def test_attachments_inheritance_multiple_and_skips(self):
         rows = [message(upload(1, '一つ.xlsx', '  11月の月報です。\n'), 1),
                 message(upload(2) + upload(3), 2, minutes=10),
@@ -114,6 +121,7 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual([x['file_id'] for x in items], ['1', '2', '3', '4', '5'])
         self.assertEqual(items[0]['name'], '一つ.xlsx')
         self.assertEqual([x['caption'] for x in items], ['11月の月報です。'] * 3 + ['', ''])
+        self.assertEqual([x['own_caption'] for x in items], ['11月の月報です。', '', '', '', ''])
 
     def test_since_is_japan_date(self):
         time = dt.datetime(2026, 12, 3, 15, tzinfo=dt.timezone.utc)
@@ -201,6 +209,30 @@ class ContentTests(Fixture):
 
 
 class ShelfTests(Fixture):
+    def test_receipt_shelf_safety(self):
+        shelf = f'{s.RECEIPTS}/2026-12'
+        s.prepare_shelf(self.root, shelf, create=False)
+        self.assertFalse((self.root / s.RECEIPTS).exists())
+        self.assertTrue(s.prepare_shelf(self.root, shelf).is_dir())
+        self.assertTrue(s.prepare_shelf(self.root, s.RECEIPTS).is_dir())
+        for invalid in (f'{s.RECEIPTS}/2026-99', f'{s.RECEIPTS}/2026-12/勝手な棚'):
+            with self.assertRaises(s.Trouble):
+                s.prepare_shelf(self.root, invalid)
+        outside = self.base / '作り物の外'
+        outside.mkdir()
+        (self.root / shelf).rmdir()
+        (self.root / s.RECEIPTS).rmdir()
+        (self.root / s.RECEIPTS).symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(s.Trouble):
+            s.prepare_shelf(self.root, shelf)
+        self.assertFalse(list(outside.iterdir()))
+        (self.root / s.RECEIPTS).unlink()
+        import shutil
+        shutil.rmtree(self.root / s.PRIVATE)
+        with self.assertRaises(s.Trouble):
+            s.prepare_shelf(self.root, shelf)
+        self.assertFalse((self.root / s.PRIVATE).exists())
+
     def test_missing_existing_shelves_are_not_created(self):
         for parent, shelf in [(s.PROFIT, f'{s.PROFIT}/2026-11'),
                               (s.MEETING, f'{s.MEETING}/2026-11_業績会議'),
@@ -261,6 +293,78 @@ class ShelfTests(Fixture):
 
 
 class RunTests(Fixture):
+    def test_receipt_goes_to_receipt_shelf_without_task(self):
+        self.messages = [message(upload(name='作り物.jpg', caption='【領収書】見本スーパー'))]
+        self.payloads = {'111': ('作り物.jpg', b'fake image')}
+        with patch('sorter.classify') as classify, patch('sorter.salary_in') as salary:
+            result = self.execute()
+        self.assertTrue(result['ok'])
+        classify.assert_not_called()
+        salary.assert_not_called()
+        self.assertEqual(result['counts'], {'領収書': 1})
+        self.assertEqual(s.pending_count(self.root), 0)
+        self.assertIsNone(result['task_id'])
+        self.assertEqual([call[2] for call in self.calls], ['history', 'download'])
+        done = json.loads((self.state / 'done.json').read_text())
+        self.assertEqual(done['111'], {'at': s.stamp(NOW), 'kind': '領収書',
+                                      'month': '2026-12', 'shelf': f'{s.RECEIPTS}/2026-12'})
+        copied = list((self.root / s.RECEIPTS / '2026-12').iterdir())
+        self.assertEqual(len(copied), 1)
+        self.assertEqual(copied[0].read_bytes(), b'fake image')
+        self.assertNotIn('見本スーパー', self.output + json.dumps(done, ensure_ascii=False))
+        self.assertNotIn('作り物', self.output + json.dumps(done, ensure_ascii=False))
+
+    def test_receipt_caption_not_inherited(self):
+        self.messages = [message(upload(caption='【領収書】見本スーパー')),
+                         message(upload(222, '月報.xlsx'), 2, minutes=5)]
+        self.payloads = {'222': ('月報.xlsx', self.workbook())}
+        items = s.attachments(self.messages, NOW.date())
+        self.assertEqual(items[1]['own_caption'], '')
+        self.assertEqual(items[1]['caption'], '')
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        self.assertEqual(done['111']['kind'], '領収書')
+        self.assertEqual(done['222']['shelf'], f'{s.MEETING}/2026-11_業績会議')
+
+    def test_receipt_wins_over_filename_words(self):
+        self.messages = [message(upload(111, '損益.jpg', '【領収書】見本スーパー')),
+                         message(upload(222, '契約.jpg', '【領収書】見本スーパー'), 2),
+                         message(upload(333, '領収書.pdf', '【月報】'), 3),
+                         message(upload(444, '作り物.jpg', '【月報】\n【領収書】'), 4)]
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        for file_id in ('111', '222'):
+            self.assertEqual(done[file_id]['shelf'], f'{s.RECEIPTS}/2026-12')
+        for file_id in ('333', '444'):
+            self.assertEqual(done[file_id]['kind'], '月報')
+            self.assertFalse(done[file_id]['shelf'].startswith(s.RECEIPTS))
+
+    def test_receipt_from_anyone(self):
+        self.messages = [message(upload(caption='【領収書】'), account=999)]
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        self.assertEqual(done['111']['shelf'], f'{s.RECEIPTS}/2026-12')
+
+    def test_receipt_month_is_posted_month(self):
+        times = [dt.datetime(2026, 12, 31, 14, 59, tzinfo=dt.timezone.utc),
+                 dt.datetime(2026, 12, 31, 15, 1, tzinfo=dt.timezone.utc)]
+        self.messages = [message(upload(111 + i, '作り物_2025年11月.jpg', '【領収書】見本スーパー 2025年11月'),
+                                 number=i + 1, sent=sent) for i, sent in enumerate(times)]
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        for file_id, month in (('111', '2026-12'), ('112', '2027-01')):
+            self.assertEqual(done[file_id]['month'], month)
+            self.assertEqual(done[file_id]['shelf'], f'{s.RECEIPTS}/{month}')
+
+    def test_receipt_dry_run_does_not_create_shelf(self):
+        self.messages = [message(upload(caption='【領収書】見本スーパー'))]
+        result = self.execute(dry=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['counts'], {'領収書': 1})
+        self.assertFalse((self.root / s.RECEIPTS).exists())
+        self.assertFalse((self.state / 'done.json').exists())
+        self.assertEqual([call[2] for call in self.calls], ['history', 'download'])
+
     def test_success_records_last_ok(self):
         previous = s.stamp(NOW - dt.timedelta(days=1))
         s.write_json(self.state / 'status.json', {'last_ok': previous})
