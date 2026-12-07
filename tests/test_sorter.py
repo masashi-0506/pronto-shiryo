@@ -35,7 +35,7 @@ class Fixture(unittest.TestCase):
         self.state = self.base / 'state'
         self.state.mkdir()
         self.root.mkdir()
-        for shelf in [s.PRIVATE, s.KYOTEI, s.RULES, s.PROFIT, s.MEETING, s.MATERIAL,
+        for shelf in [s.PRIVATE, s.KYOTEI, s.RULES, s.COMPANY_CONTRACT, s.PROFIT, s.MEETING, s.MATERIAL,
                       *(f'{s.CONTRACT}/{store}' for store in s.STORES)]:
             (self.root / shelf).mkdir(parents=True, exist_ok=True)
         self.messages = []
@@ -164,10 +164,61 @@ class ParsingTests(unittest.TestCase):
 
     def test_private_document_priority(self):
         cases = {'雇用契約書_見本店.pdf': '契約書', '規定の書式.pdf': '分からない',
-                 '契約と就業規則': '就業規則', '就業規則と36協定': '36協定'}
+                 '契約と就業規則': '就業規則', '就業規則と36協定': '36協定',
+                 '契約と36協定届': '36協定', '雇用契約と賃金規程': '就業規則'}
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(s.classify(text), expected)
+
+    def test_company_contract_names_and_shelf(self):
+        self.assertEqual(s.COMPANY_CONTRACT, f'{s.PRIVATE}/契約（FC・家賃・リース・保険）')
+        for name in ('フランチャイズ契約書_' + s.STORES[2] + '.pdf',
+                     '賃貸借契約書.pdf', 'リース契約書.pdf', '保険契約_見本.pdf',
+                     '契約書_見本店.pdf'):
+            with self.subTest(name=name):
+                kind = s.classify(name)
+                self.assertEqual(kind, '会社の契約')
+                self.assertEqual(s.shelf_for(kind, '2026-11', s.store_for(name), False, False),
+                                 s.COMPANY_CONTRACT)
+                for salary in (False, True):
+                    for readable in (False, True):
+                        for month in ('2026-10', '2026-11'):
+                            for store in (None, *s.STORES):
+                                self.assertEqual(s.shelf_for(kind, month, store, readable, salary),
+                                                 s.COMPANY_CONTRACT)
+
+    def test_partner_contract_is_company_contract(self):
+        for name in ('パートナー契約書_' + s.STORES[2] + '.pdf', 'パートナーシップ契約_見本.pdf'):
+            with self.subTest(name=name):
+                self.assertEqual(s.classify(name), '会社の契約')
+        self.assertEqual(s.classify('パートナー店のパート契約書.pdf'), '契約書')
+
+    def test_employment_contract_names_and_shelves(self):
+        cases = [('雇用契約書_' + s.STORES[0] + '.pdf', s.STORES[0]),
+                 ('アルバイト契約書_' + s.STORES[1] + '.pdf', s.STORES[1]),
+                 ('労働条件通知書_' + s.STORES[3] + '.pdf', s.STORES[3]),
+                 ('労働契約書_見本店.pdf', None), ('パート契約書_見本店.pdf', None)]
+        for name, store in cases:
+            with self.subTest(name=name):
+                kind = s.classify(name)
+                self.assertEqual(kind, '契約書')
+                self.assertEqual(s.store_for(name), store)
+                self.assertEqual(s.shelf_for(kind, '2026-11', store, False, False),
+                                 f'{s.CONTRACT}/{store}' if store else s.PENDING)
+
+    def test_employment_words_without_contract_keep_other_kinds(self):
+        cases = [('パート人件費の月報_見本店.xlsx', '月報'),
+                 ('アルバイト募集の業績会議.pdf', '業績会議'),
+                 ('パートさんのシフト表.xlsx', '分からない')]
+        for name, kind in cases:
+            with self.subTest(name=name):
+                self.assertEqual(s.classify(name), kind)
+
+    def test_contracts_keep_priority_over_other_kinds(self):
+        for text in ('資格', '営業許可', '消防', '材料比率', '損益', '月報', '業績会議'):
+            for contract, kind in (('契約', '会社の契約'), ('雇用契約', '契約書')):
+                with self.subTest(text=text, contract=contract):
+                    self.assertEqual(s.classify(contract + '\n' + text), kind)
 
     def test_months(self):
         cases = [('26年10月・11月見込PL', '', '2026-11'), ('', '材料比率報告書_2611', '2026-11'),
@@ -241,7 +292,7 @@ class ContentTests(Fixture):
 
 class ShelfTests(Fixture):
     def test_private_document_shelves_must_exist(self):
-        for shelf in (s.KYOTEI, s.RULES):
+        for shelf in (s.KYOTEI, s.RULES, s.COMPANY_CONTRACT):
             for create in (False, True):
                 self.assertEqual(s.prepare_shelf(self.root, shelf, create=create), self.root.resolve() / shelf)
             (self.root / shelf).rmdir()
@@ -334,6 +385,29 @@ class ShelfTests(Fixture):
 
 
 class RunTests(Fixture):
+    def test_company_contract_records_private_shelf(self):
+        name = 'フランチャイズ契約書_' + s.STORES[2] + '.pdf'
+        self.messages = [message(upload(name=name))]
+        self.payloads = {'111': (name, b'fake')}
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        self.assertEqual(done['111'], {'at': s.stamp(NOW), 'kind': '会社の契約',
+                                      'month': '2026-11', 'shelf': s.COMPANY_CONTRACT})
+        copied = list((self.root / s.COMPANY_CONTRACT).iterdir())
+        self.assertEqual(len(copied), 1)
+        self.assertEqual(copied[0].read_bytes(), b'fake')
+        self.assertFalse([path for path in (self.root / s.MANAGERS).rglob('*') if path.is_file()])
+
+    def test_missing_company_contract_shelf_does_not_copy(self):
+        self.messages = [message(upload(name='フランチャイズ契約書_' + s.STORES[2] + '.pdf'))]
+        (self.root / s.COMPANY_CONTRACT).rmdir()
+        result = self.execute()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['errors'], {'前からあるはずの棚がない': 1})
+        self.assertFalse((self.root / s.COMPANY_CONTRACT).exists())
+        self.assertFalse((self.state / 'done.json').exists())
+        self.assertFalse([path for path in self.root.rglob('*') if path.is_file()])
+
     def test_receipt_goes_to_receipt_shelf_without_task(self):
         self.messages = [message(upload(name='作り物.jpg', caption='【領収書】見本スーパー'))]
         self.payloads = {'111': ('作り物.jpg', b'fake image')}
