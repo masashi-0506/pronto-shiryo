@@ -35,7 +35,8 @@ class Fixture(unittest.TestCase):
         self.state = self.base / 'state'
         self.state.mkdir()
         self.root.mkdir()
-        for shelf in [s.PRIVATE, s.PROFIT, s.MEETING, s.MATERIAL, *(f'{s.CONTRACT}/{store}' for store in s.STORES)]:
+        for shelf in [s.PRIVATE, s.KYOTEI, s.RULES, s.PROFIT, s.MEETING, s.MATERIAL,
+                      *(f'{s.CONTRACT}/{store}' for store in s.STORES)]:
             (self.root / shelf).mkdir(parents=True, exist_ok=True)
         self.messages = []
         self.payloads = {}
@@ -143,6 +144,31 @@ class ParsingTests(unittest.TestCase):
                                ('一宮 岐阜', None), ('試験', None)]:
             self.assertEqual(s.store_for(text), expected)
 
+    def test_private_document_names_and_shelves(self):
+        cases = [('36協定届(電申特別条項)　見本店.pdf', '36協定', s.KYOTEI),
+                 ('３６協定届.pdf', '36協定', s.KYOTEI),
+                 ('休日労働に関する協定.pdf', '36協定', s.KYOTEI),
+                 ('サブロク.pdf', '36協定', s.KYOTEI),
+                 ('就業規則20261016.doc', '就業規則', s.RULES),
+                 ('賃金規程20261016.doc', '就業規則', s.RULES),
+                 ('パートタイマー賃金規程20261016.doc', '就業規則', s.RULES)]
+        for name, kind, shelf in cases:
+            with self.subTest(name=name):
+                self.assertEqual(s.classify(name), kind)
+                for salary in (False, True):
+                    for readable in (False, True):
+                        for month, store in [('2026-11', None), ('2026-10', s.STORES[0])]:
+                            self.assertEqual(s.shelf_for(kind, month, store, readable, salary), shelf)
+        self.assertEqual(s.KYOTEI, f'{s.PRIVATE}/36協定（4店）')
+        self.assertEqual(s.RULES, f'{s.PRIVATE}/就業規則・賃金規程')
+
+    def test_private_document_priority(self):
+        cases = {'雇用契約書_見本店.pdf': '契約書', '規定の書式.pdf': '分からない',
+                 '契約と就業規則': '就業規則', '就業規則と36協定': '36協定'}
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(s.classify(text), expected)
+
     def test_months(self):
         cases = [('26年10月・11月見込PL', '', '2026-11'), ('', '材料比率報告書_2611', '2026-11'),
                  ('', '', '2026-11'), ('２０２５年１２月 ２０２６年３月', '', '2026-03'),
@@ -214,6 +240,16 @@ class ContentTests(Fixture):
 
 
 class ShelfTests(Fixture):
+    def test_private_document_shelves_must_exist(self):
+        for shelf in (s.KYOTEI, s.RULES):
+            for create in (False, True):
+                self.assertEqual(s.prepare_shelf(self.root, shelf, create=create), self.root.resolve() / shelf)
+            (self.root / shelf).rmdir()
+            for create in (False, True):
+                with self.assertRaisesRegex(s.Trouble, '^前からあるはずの棚がない$'):
+                    s.prepare_shelf(self.root, shelf, create=create)
+                self.assertFalse((self.root / shelf).exists())
+
     def test_receipt_shelf_safety(self):
         shelf = f'{s.RECEIPTS}/2026-12'
         s.prepare_shelf(self.root, shelf, create=False)
@@ -445,6 +481,20 @@ class RunTests(Fixture):
         self.assertEqual(self.downloads, ['111'])
         self.assertFalse(list((self.state / 'staging').iterdir()))
         self.assertNotIn('作り物', self.output)
+
+    def test_private_documents_keep_month_in_done(self):
+        cases = [('111', '36協定届_見本店.pdf', '36協定', s.KYOTEI),
+                 ('222', '賃金規程_見本店.doc', '就業規則', s.RULES)]
+        for number, name, kind, shelf in cases:
+            self.messages.append(message(upload(number, name, '2026年10月'), number=int(number)))
+            self.payloads[number] = (name, b'fake')
+        self.assertTrue(self.execute()['ok'])
+        done = json.loads((self.state / 'done.json').read_text())
+        for number, name, kind, shelf in cases:
+            self.assertEqual(done[number]['kind'], kind)
+            self.assertEqual(done[number]['month'], '2026-10')
+            self.assertEqual(done[number]['shelf'], shelf)
+            self.assertEqual(len(list((self.root / shelf).iterdir())), 1)
 
     def test_salary_workbook_and_unreadable_monthly(self):
         self.messages = [message(upload(111, '作り物.xlsx', '月報')), message(upload(222, '作り物.pdf', '月報'), 2)]

@@ -29,6 +29,8 @@ ROOM = '455042146'
 ERROR_ROOM = '450349792'
 PRIVATE = '11_前田・住野だけ'
 MANAGERS = '12_店長用（前田・住野・店長）'
+KYOTEI = f'{PRIVATE}/36協定（4店）'
+RULES = f'{PRIVATE}/就業規則・賃金規程'
 PROFIT = f'{PRIVATE}/試算表・店ごとの損益'
 ARCHIVE = f'{PRIVATE}/資料提出の控え（前田・住野だけ）'
 PENDING = f'{PRIVATE}/資料提出_仕分け待ち'
@@ -92,7 +94,9 @@ def attachments(messages: list[dict], since: dt.date) -> list[dict]:
 
 def classify(text: str) -> str:
     text = nfkc(text)
-    rules = [('契約書', ('契約', '雇用')), ('資格', ('資格', '衛生責任者', '防火管理者')),
+    rules = [('36協定', ('36協定', '休日労働に関する協定', 'サブロク')),
+             ('就業規則', ('就業規則', '規程')),
+             ('契約書', ('契約', '雇用')), ('資格', ('資格', '衛生責任者', '防火管理者')),
              ('営業許可', ('営業許可', '許可証')), ('消防', ('消防',)),
              ('材料比率', ('材料比率',)), ('損益', ('損益', '見込')),
              ('月報', ('月報',)), ('業績会議', ('業績', '会議', '検討会', '総括', '前年比'))]
@@ -181,6 +185,10 @@ def shelf_for(kind: str, month: str, store: str | None, readable: bool, salary: 
         raise Trouble('置き場が安全でない')
     if kind == '損益':
         return f'{PROFIT}/{month}'
+    if kind == '36協定':
+        return KYOTEI
+    if kind == '就業規則':
+        return RULES
     if salary:
         return f'{ARCHIVE}/{month}'
     if kind == '契約書':
@@ -226,7 +234,8 @@ def prepare_shelf(root: Path, shelf: str, create: bool = True) -> Path:
         allowed |= bool(MONTH.fullmatch(shelf[len(PROFIT) + 1:]))
     if shelf.startswith(MEETING + '/'):
         allowed |= bool(re.fullmatch(r'20\d{2}-(?:0[1-9]|1[0-2])_業績会議', shelf[len(MEETING) + 1:]))
-    existing = {PRIVATE, MANAGERS, PROFIT, MEETING, MATERIAL, *(f'{CONTRACT}/{s}' for s in STORES)}
+    existing = {PRIVATE, MANAGERS, KYOTEI, RULES, PROFIT, MEETING, MATERIAL,
+                *(f'{CONTRACT}/{s}' for s in STORES)}
     if not allowed and shelf not in existing:
         raise Trouble('置き場が安全でない')
     required = (PRIVATE if shelf == PENDING or shelf == ARCHIVE or shelf.startswith(ARCHIVE + '/')
